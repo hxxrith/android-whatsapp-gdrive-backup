@@ -1,0 +1,19 @@
+# Local runtime state & logs
+state.json
+*.epoch
+*.lock
+logs/
+*.log
+config.env
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Secrets & rclone configs (never commit)
+rclone.conf
+*.conf
+*.token
+.env
+*.bak
