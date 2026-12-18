@@ -8,7 +8,6 @@ Usage:
   python backup_whatsapp.py --remote "gdrive:MyBackup" # Custom rclone remote/folder
   python backup_whatsapp.py --since "2026-01-01 00:00:00"
   python backup_whatsapp.py --dry-run                  # Preview matching files without uploading
-  python backup_whatsapp.py --delete-after             # Optional: delete verified uploaded files from phone
 """
 
 import argparse
@@ -142,79 +141,114 @@ def detect_phone_media_root(serial: str | None, override: str | None) -> str:
     raise FileNotFoundError(f"WhatsApp Media directory not found on device. Checked: {candidates}")
 
 
+def safe_relative_path(path: str) -> str:
+    """Require a portable relative path before writing any staged file."""
+    if path.startswith("./"):
+        path = path[2:]
+    devices = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+    devices.update(p + n for p in ("COM", "LPT") for n in "123456789¹²³")
+    for part in path.split("/"):
+        if (not part or part in {".", ".."} or part.endswith((".", " "))
+                or part.split(".", 1)[0].rstrip().upper() in devices
+                or any(c in '<>:"\\|?*' or ord(c) < 32 or ord(c) == 127
+                       or 0xD800 <= ord(c) <= 0xDFFF for c in part)):
+            raise ValueError(f"Unsafe or non-portable path: {path!r}")
+    return path
+
+
+def parse_phone_listing(raw: bytes, cutoff: int, folder: str) -> tuple[int, list[tuple[str, int, int]]]:
+    marker = b"WA_SCAN_OK\0"
+    if not raw.endswith(marker):
+        raise ValueError(f"Incomplete phone scan for {folder}")
+    raw = raw[:-len(marker)]
+    if not raw:
+        return 0, []
+    if not raw.endswith(b"\0"):
+        raise ValueError(f"Invalid phone scan payload for {folder}")
+    matched = []
+    seen = set()
+    total = 0
+    for record in raw[:-1].decode("utf-8").split("\0"):
+        timestamp, length, name = record.split("|", 2)
+        mtime, size = int(timestamp), int(length)
+        if size < 0 or not name.startswith("./"):
+            raise ValueError(f"Invalid phone scan record for {folder}")
+        if name.rsplit("/", 1)[-1] == ".nomedia":
+            continue
+        total += 1
+        if mtime >= cutoff:
+            path = safe_relative_path(name)
+            if path in seen:
+                raise ValueError(f"Duplicate phone path: {path!r}")
+            seen.add(path)
+            matched.append((path, size, mtime))
+    return total, matched
+
+
+def copy_staged_archive(stream, expected: dict[str, tuple[int, int]], dest: Path) -> int:
+    root = dest.resolve(strict=True)
+    seen = set()
+    with tarfile.open(fileobj=stream, mode="r|") as archive:
+        for member in archive:
+            path = safe_relative_path(member.name)
+            if not member.isfile() or path in seen or expected.get(path) != (member.size, member.mtime):
+                raise ValueError(f"Unexpected or changed archive entry: {path!r}")
+            out = root.joinpath(*path.split("/"))
+            out.resolve().relative_to(root)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            source = archive.extractfile(member)
+            if source is None:
+                raise ValueError(f"Unreadable archive entry: {path!r}")
+            with source, out.open("xb") as target:
+                shutil.copyfileobj(source, target, length=256 * 1024)
+            os.utime(out, (member.mtime, member.mtime))
+            seen.add(path)
+    if seen != expected.keys():
+        raise ValueError(f"Incomplete archive: received {len(seen)} of {len(expected)} files")
+    return len(seen)
+
+
 def list_new_phone_files(
     serial: str | None, phone_root: str, folder: str, cutoff_epoch: int
 ) -> tuple[int, list[tuple[str, int, int]]]:
     remote_dir = f"{phone_root}/{folder}"
+    scan = (
+        'for path do '
+        'meta=$(stat -c "%Y|%s" "$path") || exit 1; '
+        'printf "%s|%s\\000" "$meta" "$path" || exit 1; '
+        'done'
+    )
     cmd = (
         f"if [ -d {shlex.quote(remote_dir)} ]; then "
-        f"cd {shlex.quote(remote_dir)} && find . -type f -exec stat -c '%Y|%s|%n' {{}} +; "
-        f"fi"
+        f"cd {shlex.quote(remote_dir)} && find . -type f -exec sh -c {shlex.quote(scan)} sh {{}} +; "
+        r"fi && printf 'WA_SCAN_OK\000'"
     )
-    proc = subprocess.run(
-        adb_cmd(serial, "shell", cmd), capture_output=True, text=True, encoding="utf-8", errors="replace"
-    )
+    proc = subprocess.run(adb_cmd(serial, "exec-out", cmd), capture_output=True)
     if proc.returncode != 0:
-        raise RuntimeError(f"adb shell scan failed for {folder}: {proc.stderr.strip()}")
-
-    total = 0
-    matched = []
-    for line in proc.stdout.splitlines():
-        parts = line.strip().split("|", 2)
-        if len(parts) != 3:
-            continue
-        mtime_s, sz_s, rel = parts
-        try:
-            mtime = int(mtime_s)
-            sz = int(sz_s)
-        except ValueError:
-            continue
-        rel = rel[2:] if rel.startswith("./") else rel
-        if rel.endswith(".nomedia"):
-            continue
-        total += 1
-        if mtime >= cutoff_epoch:
-            matched.append((rel, sz, mtime))
-    return total, matched
+        raise RuntimeError(f"ADB phone scan failed for {folder} (exit {proc.returncode})")
+    return parse_phone_listing(proc.stdout, cutoff_epoch, folder)
 
 
-def pull_batch_tar(serial: str | None, phone_root: str, folder: str, batch_rels: list[str], dest_dir: Path) -> int:
+def pull_batch_tar(serial: str | None, phone_root: str, folder: str, batch: list[tuple[str, int, int]], dest_dir: Path) -> int:
+    expected = {path: (size, mtime) for path, size, mtime in batch}
+    if len(expected) != len(batch):
+        raise ValueError("Duplicate paths in archive manifest")
+    quoted = " ".join(shlex.quote("./" + safe_relative_path(path)) for path in expected)
     remote_dir = f"{phone_root}/{folder}"
-    quoted = " ".join(shlex.quote(r) for r in batch_rels)
     remote_cmd = f"cd {shlex.quote(remote_dir)} && tar -cf - {quoted}"
-    proc = subprocess.Popen(adb_cmd(serial, "exec-out", remote_cmd), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    extracted = 0
-    try:
-        with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
-            for member in tf:
-                if not member.isfile():
-                    continue
-                rel = member.name.lstrip("./")
-                out_path = dest_dir / Path(rel)
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                src_f = tf.extractfile(member)
-                if src_f is None:
-                    continue
-                with open(out_path, "wb") as out_f:
-                    shutil.copyfileobj(src_f, out_f, length=256 * 1024)
-                try:
-                    os.utime(out_path, (member.mtime, member.mtime))
-                except OSError:
+    with tempfile.TemporaryFile() as stderr:
+        with subprocess.Popen(adb_cmd(serial, "exec-out", remote_cmd), stdout=subprocess.PIPE, stderr=stderr) as proc:
+            assert proc.stdout is not None
+            try:
+                extracted = copy_staged_archive(proc.stdout, expected, dest_dir)
+                while proc.stdout.read(64 * 1024):
                     pass
-                extracted += 1
-    finally:
-        proc.wait()
+            except BaseException:
+                proc.kill()
+                raise
+            if proc.wait() != 0:
+                raise RuntimeError(f"ADB archive creation failed for {folder} (exit {proc.returncode})")
     return extracted
-
-
-def delete_phone_batch(serial: str | None, phone_root: str, folder: str, batch_rels: list[str]) -> int:
-    remote_dir = f"{phone_root}/{folder}"
-    quoted = " ".join(shlex.quote(r) for r in batch_rels)
-    remote_cmd = f"cd {shlex.quote(remote_dir)} && rm -f -- {quoted}"
-    proc = subprocess.run(
-        adb_cmd(serial, "shell", remote_cmd), capture_output=True, text=True, encoding="utf-8", errors="replace"
-    )
-    return proc.returncode
 
 
 def upload_folder_rclone(
@@ -227,6 +261,7 @@ def upload_folder_rclone(
         str(local_dir),
         target,
         "--no-traverse",
+        "--checksum",
         "--transfers", "8",
         "--checkers", "16",
         "--drive-chunk-size", "64M",
@@ -257,8 +292,10 @@ def main():
     parser.add_argument("--since", type=str, default=None, help="Override cutoff timestamp (e.g. '2026-01-01 00:00:00')")
     parser.add_argument("--dry-run", action="store_true", help="Preview matching files without pulling or uploading")
     parser.add_argument("--keep-stage", action="store_true", help="Keep staged files after upload")
-    parser.add_argument("--delete-after", action="store_true", help="Delete files from phone after verified upload")
+    parser.add_argument("--delete-after", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.delete_after:
+        parser.error("--delete-after is disabled: desktop backups never delete phone originals")
 
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_file = LOG_DIR / f"backup-{datetime.date.today().isoformat()}.log"
@@ -273,7 +310,8 @@ def main():
         sys.exit(1)
 
     state = load_state()
-    cutoff_epoch = parse_timestamp(args.since) if args.since else int(state["last_cutoff_epoch"])
+    custom_scope = args.remote != DEFAULT_RCLONE_REMOTE or bool(args.serial or args.phone_root)
+    cutoff_epoch = parse_timestamp(args.since) if args.since else (0 if custom_scope else int(state["last_cutoff_epoch"]))
     effective_cutoff = max(0, cutoff_epoch - SAFETY_BUFFER_SEC) if cutoff_epoch > 0 else 0
     if cutoff_epoch > 0:
         log(
@@ -298,55 +336,43 @@ def main():
     run_start_epoch = int(time.time())
     folders = IMAGES_ONLY_FOLDERS if args.images_only else ALL_MEDIA_FOLDERS
     total_uploaded = 0
-    total_deleted = 0
 
-    for folder in folders:
-        total_phone, new_files = list_new_phone_files(args.serial, phone_root, folder, effective_cutoff)
-        if not new_files:
-            if total_phone > 0:
-                log(f"{folder}: phone={total_phone}, new=0 (skipped)", log_file)
-            continue
+    try:
+        for folder in folders:
+            total_phone, new_files = list_new_phone_files(args.serial, phone_root, folder, effective_cutoff)
+            if not new_files:
+                if total_phone > 0:
+                    log(f"{folder}: phone={total_phone}, new=0 (skipped)", log_file)
+                continue
 
-        new_mb = sum(sz for _, sz, _ in new_files) / (1024 ** 2)
-        log(f"{folder}: phone={total_phone}, new={len(new_files)} ({new_mb:.2f} MB)", log_file)
+            new_mb = sum(sz for _, sz, _ in new_files) / (1024 ** 2)
+            log(f"{folder}: phone={total_phone}, new={len(new_files)} ({new_mb:.2f} MB)", log_file)
 
-        if args.dry_run:
-            continue
+            if args.dry_run:
+                continue
 
-        dest_dir = stage_dir / folder
-        if dest_dir.exists():
-            shutil.rmtree(dest_dir, ignore_errors=True)
-        dest_dir.mkdir(parents=True, exist_ok=True)
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            dest_dir = Path(tempfile.mkdtemp(prefix=f"{folder}-", dir=stage_dir.resolve()))
 
-        pulled = 0
-        for i in range(0, len(new_files), TAR_BATCH_SIZE):
-            batch = [x[0] for x in new_files[i : i + TAR_BATCH_SIZE]]
-            pulled += pull_batch_tar(args.serial, phone_root, folder, batch, dest_dir)
-        log(f"{folder}: pulled {pulled}/{len(new_files)} files to {dest_dir}", log_file)
-
-        rc = upload_folder_rclone(rclone_exe, dest_dir, args.remote, folder, dry_run=False, log_file=log_file)
-        if rc == 0:
+            pulled = 0
+            for i in range(0, len(new_files), TAR_BATCH_SIZE):
+                batch = new_files[i : i + TAR_BATCH_SIZE]
+                pulled += pull_batch_tar(args.serial, phone_root, folder, batch, dest_dir)
+            if pulled != len(new_files):
+                raise ValueError(f"{folder}: expected {len(new_files)} files, staged {pulled}")
+            log(f"{folder}: pulled {pulled}/{len(new_files)} files to {dest_dir}", log_file)
+            rc = upload_folder_rclone(rclone_exe, dest_dir, args.remote, folder, dry_run=False, log_file=log_file)
+            if rc != 0:
+                raise RuntimeError(f"rclone copy failed for {folder} (exit {rc}); staging kept")
             total_uploaded += pulled
-            if args.delete_after:
-                del_ok = True
-                for i in range(0, len(new_files), TAR_BATCH_SIZE):
-                    batch = [x[0] for x in new_files[i : i + TAR_BATCH_SIZE]]
-                    if delete_phone_batch(args.serial, phone_root, folder, batch) != 0:
-                        del_ok = False
-                if del_ok:
-                    total_deleted += len(new_files)
-                    log(f"{folder}: deleted {len(new_files)} verified files from phone.", log_file)
-                else:
-                    log(f"WARNING: some phone deletions failed for {folder}.", log_file)
-
             if not args.keep_stage:
-                shutil.rmtree(dest_dir, ignore_errors=True)
-                log(f"{folder}: upload verified, cleaned staging folder.", log_file)
-        else:
-            log(f"ERROR: rclone copy failed for {folder} (rc={rc}); watermark NOT advanced, staging kept.", log_file)
-            sys.exit(rc)
+                shutil.rmtree(dest_dir)
+            log(f"{folder}: uploaded {pulled} files.", log_file)
+    except (OSError, RuntimeError, ValueError, tarfile.TarError) as exc:
+        log(f"ERROR: {exc}; watermark unchanged.", log_file)
+        sys.exit(1)
 
-    if not args.dry_run:
+    if not args.dry_run and not args.images_only and not args.since and not custom_scope:
         state["last_cutoff_epoch"] = run_start_epoch
         state["last_cutoff_iso"] = epoch_to_local_iso(run_start_epoch)
         state["last_run_iso"] = epoch_to_local_iso(int(time.time()))
@@ -356,7 +382,7 @@ def main():
 
     elapsed = time.monotonic() - t0
     log(
-        f"=== Backup Complete in {elapsed:.1f}s (uploaded={total_uploaded}, deleted={total_deleted}, dry_run={args.dry_run}) ===",
+        f"=== Backup Complete in {elapsed:.1f}s (uploaded={total_uploaded}, dry_run={args.dry_run}) ===",
         log_file,
     )
 

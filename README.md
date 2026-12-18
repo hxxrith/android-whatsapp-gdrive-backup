@@ -32,14 +32,14 @@ bash install.sh
 
 By default, `install.sh`:
 - Installs `rclone` and `cronie`
-- Prompts `rclone config` if `gdrive:` remote is not configured yet
+- Authorizes a new limited-scope `gdrive:` remote if one is not configured yet
 - Schedules incremental backup at **02:00 & 14:00 daily** (`~/.wa-backup/sync.sh`)
-- Schedules 7-day verified retention cleanup at **02:30 daily** (`~/.wa-backup/cleanup_old.sh`)
+- Keeps deletion disabled by default; `--enable-cleanup` opts in to 7-day retention cleanup at **02:30 daily**.
 - Configures `~/.termux/boot/start-wa-backup-cron.sh` so `crond` starts automatically after reboot
 
 ### Customization
 Edit `~/.wa-backup/config.env` to change `RCLONE_REMOTE`, `RETENTION_AGE` (e.g. `7d`, `14d`, `30d`), `SRC_DIR`, or `TRANSFERS`.
-Pass `--no-cleanup` to `install.sh` if you only want backups without local deletion.
+Run `cleanup_old.sh --dry-run` to preview the optional retention step. Only an explicit `--apply` enables deletion; it requires a direct Google Drive remote.
 
 ---
 
@@ -60,8 +60,6 @@ python desktop-adb/backup_whatsapp.py
 # Custom remote or starting date
 python desktop-adb/backup_whatsapp.py --remote "gdrive:WhatsApp Media" --since "2026-01-01 00:00:00"
 
-# Optional: delete verified uploaded files from phone
-python desktop-adb/backup_whatsapp.py --delete-after
 ```
 
 On Windows, register a silent daily Task Scheduler job:
@@ -71,3 +69,14 @@ powershell -ExecutionPolicy Bypass -File .\desktop-adb\register_windows_task.ps1
 
 ## License
 MIT
+
+## Backup safety
+
+Desktop runs never delete phone originals. Old invocations with `--delete-after` now exit with an error before connecting.
+Desktop copies stop before advancing the watermark if the phone scan, archive manifest, or rclone copy fails.
+Use `--since` with a known-good date to rescan after a suspected older partial backup; manual and images-only scans do not advance the global watermark.
+Files whose names cannot be staged safely across supported filesystems cause a fail-closed run; rename them on the device and retry.
+
+New Google Drive remotes use the limited `drive.file` scope. Existing remotes are not changed automatically.
+If you previously authorized full Drive access, set up a new limited-scope remote/destination, verify a test backup and restore, then revoke the old authorization when you no longer need it.
+With this scope rclone cannot see files created by a different client or uploaded through Drive itself. Keep existing backups until migration is verified.

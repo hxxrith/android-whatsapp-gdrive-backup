@@ -21,5 +21,6 @@ if ($remotes -contains "gdrive:") {
     Write-Host "Remote 'gdrive:' already exists." -ForegroundColor Green
 } else {
     Write-Host "Creating Google Drive remote 'gdrive:' (browser OAuth sign-in will open)..." -ForegroundColor Cyan
-    & $rclone config create gdrive drive scope=drive
+    & $rclone config create gdrive drive scope=drive.file
+    if ($LASTEXITCODE -ne 0) { throw "rclone authorization failed." }
 }

@@ -1,8 +1,9 @@
 #!/data/data/com.termux/files/usr/bin/bash
 set -euo pipefail
+umask 077
 
 # Universal Android WhatsApp Media Retention Cleanup (Termux + rclone)
-# Uses `rclone move --min-age <RETENTION_AGE> --no-traverse`:
+# Uses rclone move with --checksum for direct Google Drive:
 # ONLY deletes local files older than RETENTION_AGE AFTER verifying they exist on Google Drive.
 # Never touches manually saved Gallery folders (/sdcard/Pictures/WhatsApp, /sdcard/DCIM/WhatsApp).
 
@@ -67,9 +68,26 @@ if [ -z "$RESOLVED_SRC" ] || [ ! -r "$RESOLVED_SRC" ]; then
   exit 1
 fi
 
-DRY_FLAG=""
-if [ "${1:-}" = "--dry-run" ]; then
-  DRY_FLAG="--dry-run"
+# Require explicit opt-in: old jobs without --apply won't delete anything.
+DRY_FLAG="--dry-run"
+case "$#" in
+  0) ;;
+  1)
+    case "$1" in
+      --dry-run) ;;
+      --apply) DRY_FLAG="" ;;
+      *) echo 'Usage: cleanup_old.sh [--dry-run|--apply]' >&2; exit 2 ;;
+    esac ;;
+  *) echo 'Usage: cleanup_old.sh [--dry-run|--apply]' >&2; exit 2 ;;
+esac
+
+# --checksum can fall back to size-only on backends without hashes.
+# Retention applies only to a direct Google Drive backend.
+REMOTE_NAME="$(printf '%s' "$RCLONE_REMOTE" | cut -d: -f1)"
+BACKEND="$(rclone config redacted "$REMOTE_NAME" | sed -n 's/^type = //p')"
+if [ "$BACKEND" != "drive" ]; then
+  log "ERROR: cleanup requires a direct Google Drive remote."
+  exit 1
 fi
 
 log "=== WhatsApp Retention Cleanup Starting (src=$RESOLVED_SRC, min-age=$RETENTION_AGE, dry=${DRY_FLAG:-no}) ==="
@@ -77,6 +95,7 @@ log "=== WhatsApp Retention Cleanup Starting (src=$RESOLVED_SRC, min-age=$RETENT
 set +e
 rclone move "$RESOLVED_SRC" "$RCLONE_REMOTE" \
   --no-traverse \
+  --checksum \
   --min-age "$RETENTION_AGE" \
   --exclude "*.nomedia" \
   --exclude ".Statuses/**" \
