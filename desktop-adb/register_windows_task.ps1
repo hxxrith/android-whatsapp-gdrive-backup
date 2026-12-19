@@ -11,6 +11,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if ($PSBoundParameters.ContainsKey("DeleteAfter")) {
+    throw "The -DeleteAfter switch was removed for safety. No task was changed. Re-run without it to register a copy-only backup."
+}
 $taskName = "WhatsApp_Daily_GDrive_Backup"
 
 $pyw = (Get-Command pythonw.exe -ErrorAction SilentlyContinue).Source
@@ -20,7 +23,6 @@ $pythonExe = if ($pyw) { $pyw } elseif ($py) { $py } else { throw "Python not fo
 $scriptPath = Join-Path $PSScriptRoot "backup_whatsapp.py"
 $argLine = "`"$scriptPath`" --remote `"$Remote`""
 if ($ImagesOnly)  { $argLine += " --images-only" }
-if ($DeleteAfter) { $argLine += " --delete-after" }
 
 $action = New-ScheduledTaskAction -Execute $pythonExe -Argument $argLine -WorkingDirectory $PSScriptRoot
 $trigger = New-ScheduledTaskTrigger -Daily -At $Time

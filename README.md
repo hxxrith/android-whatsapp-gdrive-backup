@@ -1,11 +1,11 @@
 # Android WhatsApp → Google Drive Fast Auto-Backup
 
-Lightweight, universal, zero-Drive-scan incremental WhatsApp Media backup and automatic retention cleanup for **any Android device** using **[rclone](https://rclone.org/)**.
+Lightweight, universal, zero-Drive-scan incremental WhatsApp Media backup and optional retention cleanup for **any Android device** using **[rclone](https://rclone.org/)**.
 
 ## Key Features
 - **Works on any Android device (Android 10–15+):** Auto-detects modern (`/sdcard/Android/media/com.whatsapp/WhatsApp/Media`), legacy (`/sdcard/WhatsApp/Media`), and WhatsApp Business paths.
 - **Fast `--no-traverse` + rolling watermark:** Only scans and uploads files modified since the last successful backup — never lists tens of thousands of old files on Google Drive.
-- **Safe 7-day retention cleanup (optional):** Uses `rclone move --min-age 7d --no-traverse`, deleting local files **only after verifying they exist on Google Drive**, and never touching manually saved Gallery folders (`/sdcard/Pictures/WhatsApp`, `/sdcard/DCIM/WhatsApp`).
+- **Safe 7-day retention cleanup (optional):** Uses `rclone move --min-age 7d --no-traverse --checksum`, deleting local files **only after verifying they exist on Google Drive**, and never touching manually saved Gallery folders (`/sdcard/Pictures/WhatsApp`, `/sdcard/DCIM/WhatsApp`).
 - **Two deployment modes:**
   1. **Autonomous On-Device (`android-termux/`)** — Runs directly on Android via Termux + `rclone` + `cronie` + Termux:Boot (no PC needed, zero staging storage).
   2. **Desktop ADB (`desktop-adb/`)** — Runs from Windows, Linux, or macOS via ADB + `rclone` (zero phone background apps, zero Google Drive Desktop cache).
@@ -80,3 +80,24 @@ Files whose names cannot be staged safely across supported filesystems cause a f
 New Google Drive remotes use the limited `drive.file` scope. Existing remotes are not changed automatically.
 If you previously authorized full Drive access, set up a new limited-scope remote/destination, verify a test backup and restore, then revoke the old authorization when you no longer need it.
 With this scope rclone cannot see files created by a different client or uploaded through Drive itself. Keep existing backups until migration is verified.
+
+### Migrating an existing scheduled job
+
+A GitHub update does not replace scripts that are already installed or update the existing schedule. In PowerShell, inspect the registered command without changing anything:
+
+```powershell
+(Get-ScheduledTask -TaskName 'WhatsApp_Daily_GDrive_Backup' -TaskPath '\').Actions |
+    Select-Object Execute, Arguments, WorkingDirectory
+```
+
+If it contains `--delete-after`, disable the old job in Task Scheduler before letting it run again. Run the updated registration script from the updated checkout (`.\desktop-adb\register_windows_task.ps1`) without `-DeleteAfter`. Preserve your intended schedule and `-Remote` and any `-ImagesOnly` setting. The helper replaces the task with the same name; verify that the new action points to the updated `backup_whatsapp.py` and no longer contains `--delete-after` before running it. If the job is still disabled after replacement, re-enable it only after these checks. Do not use an older copy of the registration script.
+
+Before relying on the schedule, copy one small, non-sensitive test file from the phone through the updated backup, restore it from Drive into a separate temporary folder using the same authorized remote, and confirm that the restored file opens and matches the original. Keep the original on the phone.
+
+For Termux, check for a pre-existing cleanup job without changing anything:
+
+```bash
+crontab -l | grep -F 'cleanup_old.sh'
+```
+
+If that prints an active legacy line, use `crontab -e` to comment out that line only; keep the `sync.sh` entries and unrelated jobs. The updated copy job does not need any cleanup job. Leave cleanup disabled during migration and restore verification.
